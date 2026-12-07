@@ -282,11 +282,13 @@ floor for ever, however cleanly it is typed now.
 
 Unlock rule, evaluated at the end of a completed lesson: if the mean confidence of the
 *reachable* unlocked set ≥ 0.6 **and** no reachable unlocked key has recent accuracy < 0.90,
-unlock the next letter from the layout's unlock order, then the punctuation the current
+unlock the next letters from the layout's unlock order, then the punctuation the current
 language needs (`'`, `,`, `.`, `;`, `:`, `!`, `?`, and for French `é à è ç ù ê î ô û`, in
-that order, skipping any the host cannot reach). One letter per qualifying lesson, with
-no cap on how many a session may earn: a typist who already knows the layout should
-reach their real level in one sitting. There is no manual override: the
+that order, skipping any the host cannot reach). A lesson that just clears the gate
+earns one letter; every 0.15 of mean confidence above it earns another, up to three per
+lesson, because a typist well past the target speed is usually one who already knows the
+layout. There is no cap on how many letters a *session* may earn: they should reach their
+real level in one sitting. There is no manual override: the
 rule is the only route to an unlock, so a profile cannot hold a letter the lessons did
 not earn. (An earlier draft had `u` unlock and `l` pin; both bindings were removed.)
 

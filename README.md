@@ -30,6 +30,9 @@ terminal of at least 80×24 and nothing else.
 - Every key keeps a confidence mixing speed and accuracy. A finished lesson
   unlocks the next letter when the mean confidence of your unlocked keys reaches
   **0.6** and no key sits below **90%** accuracy over its recent keystrokes.
+  Clear **0.75** and the lesson unlocks two letters, **0.90** and it unlocks
+  three: a typist already fluent in the layout climbs to their real level at
+  their own speed instead of one key at a time.
 - There is no session cap and no unlock key: a typist who already knows the layout
   can climb to their real level in one sitting, and nothing can hand out a letter
   the lessons did not earn.
