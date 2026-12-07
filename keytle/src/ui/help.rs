@@ -59,7 +59,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 Style::new().fg(Color::DarkGray),
             )),
             Line::from(Span::styled(
-                "letters unlock themselves: clear the confidence gate and the next one arrives",
+                "letters unlock themselves: clear the confidence gate and the next ones arrive",
                 Style::new().fg(Color::DarkGray),
             )),
             Line::from(Span::styled(

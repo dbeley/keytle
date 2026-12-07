@@ -97,9 +97,13 @@ pub fn unlock_line(outcome: &UnlockOutcome) -> String {
         return "every letter is unlocked - the drill now stays on them".to_string();
     };
     match outcome.verdict {
-        Verdict::Unlock(_) => {
+        Verdict::Unlock { count: 1, .. } => {
             format!("next unlock: {ch} - finish this lesson and it is yours")
         }
+        Verdict::Unlock { count, .. } => format!(
+            "next unlock: {ch} +{} more - finish this lesson and they are yours",
+            count - 1
+        ),
         Verdict::Blocked(BlockReason::LowConfidence(mean)) => format!(
             "next unlock: {ch} - raise average confidence to {:.2} (now {mean:.2})",
             keytle_core::engine::profile::UNLOCK_CONFIDENCE
@@ -221,12 +225,28 @@ mod tests {
 
         let ready = UnlockOutcome {
             next: Some('r'),
-            verdict: Verdict::Unlock('r'),
-            mean: Some(0.9),
+            verdict: Verdict::Unlock {
+                next: 'r',
+                count: 1,
+            },
+            mean: Some(0.7),
         };
         assert_eq!(
             unlock_line(&ready),
             "next unlock: r - finish this lesson and it is yours"
+        );
+
+        let burst = UnlockOutcome {
+            next: Some('r'),
+            verdict: Verdict::Unlock {
+                next: 'r',
+                count: 3,
+            },
+            mean: Some(0.95),
+        };
+        assert_eq!(
+            unlock_line(&burst),
+            "next unlock: r +2 more - finish this lesson and they are yours"
         );
 
         let sloppy = UnlockOutcome {

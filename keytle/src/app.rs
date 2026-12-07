@@ -514,7 +514,13 @@ impl App {
         self.profile.absorb(&stats);
         self.profile.tick_session(now_ms);
         let outcome = self.unlock_outcome();
-        let event = self.profile.apply(outcome.verdict, now_ms);
+        let events = self.profile.apply(
+            outcome.verdict,
+            &self.layout,
+            &self.config.language,
+            &self.reachable_chars,
+            now_ms,
+        );
         let unlocked_after = u32::try_from(self.profile.unlocked.len()).unwrap_or(u32::MAX);
         let record = TestRecord {
             v: keytle_core::stats::RECORD_VERSION,
@@ -538,8 +544,9 @@ impl App {
             stats.net_wpm,
             stats.accuracy * 100.0
         );
-        if let Some(event) = event {
-            notice.push_str(&format!(" · unlocked {}", event.ch));
+        if !events.is_empty() {
+            let keys: Vec<String> = events.iter().map(|event| event.ch.to_string()).collect();
+            notice.push_str(&format!(" · unlocked {}", keys.join(", ")));
         }
         match stats::append(&self.tests_path, &record) {
             Ok(()) => self.records.push(record),
@@ -551,7 +558,10 @@ impl App {
         }
         let weak = self.weakest_keys();
         self.last_weak = weak;
-        self.last_unlock = Some(outcome);
+        // A successful lesson already names its letters in the notice; the
+        // verdict line is for a typist still short of the gate, so it is
+        // cleared rather than left describing an unlock that has just happened.
+        self.last_unlock = events.is_empty().then_some(outcome);
         self.notice = Some(notice);
         self.last_stats = Some(stats);
         self.session = None;
@@ -1452,6 +1462,27 @@ mod tests {
             u32::try_from(app.profile.unlocked.len()).unwrap()
         );
         assert_eq!(app.records.len(), 1, "the app remembers what it wrote");
+    }
+
+    #[test]
+    fn a_fluent_lesson_unlocks_a_burst_and_the_notice_names_every_letter() {
+        let scratch = Scratch::new();
+        let mut app = app(&scratch);
+        finish_one_lesson(&mut app, 0);
+        // The typing helper is fast and perfect, so the lesson earns the whole
+        // burst: the four starting letters plus the next three in the order.
+        let earned: BTreeSet<char> = "etaoins".chars().collect();
+        assert_eq!(app.profile.unlocked, earned);
+        let notice = app.notice.as_deref().unwrap_or_default();
+        assert!(
+            notice.contains("unlocked i, n, s"),
+            "the notice names the burst: {notice}"
+        );
+        assert!(
+            app.last_unlock.is_none(),
+            "a cleared gate is not shown as a pending unlock on the results screen"
+        );
+        assert_eq!(app.records.last().unwrap().unlocked_after, 7);
     }
 
     #[test]

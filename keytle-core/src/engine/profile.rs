@@ -10,14 +10,17 @@
 //! * the mean [`confidence`](KeyStat::confidence) of the **reachable** unlocked
 //!   keys must reach 0.6, and
 //! * no reachable unlocked key may sit below 0.9 accuracy over its *recent*
-//!   keystrokes (an EMA over roughly the last twenty, not the whole history),
+//!   keystrokes (an EMA over roughly the last twenty, not the whole history).
 //!
-//! with no ceiling on how many letters one session may unlock: a typist who
-//! already knows the layout should be able to climb to their real level in an
-//! afternoon rather than three letters at a time. Keys the host keyboard cannot
-//! produce are *excluded* from both checks: an emulated layout may unlock a
-//! letter the host cannot type at all, and leaving it in the average would
-//! deadlock progression forever.
+//! A lesson that only just clears the gate earns one letter; every
+//! [`UNLOCK_BURST_STEP`] of confidence above it earns another, up to
+//! [`MAX_UNLOCK_BURST`]. A typist who types well past the target speed is
+//! usually someone who already knows the layout, so the drill catches up with
+//! their real level in a lesson or two instead of crawling one key at a time.
+//! There is no ceiling on how many letters one *session* may unlock. Keys the
+//! host keyboard cannot produce are *excluded* from both checks: an emulated
+//! layout may unlock a letter the host cannot type at all, and leaving it in
+//! the average would deadlock progression forever.
 //!
 //! Serialisation is JSON: a profile is small, human-inspectable and versioned by
 //! its own field set.
@@ -39,6 +42,16 @@ const INITIAL_UNLOCKED: usize = 4;
 pub const SESSION_IDLE_MS: u64 = 30 * 60 * 1000;
 /// Mean confidence the reachable unlocked keys must reach.
 pub const UNLOCK_CONFIDENCE: f32 = 0.6;
+/// Confidence above the gate that buys one more letter in a lesson's burst.
+const UNLOCK_BURST_STEP: f32 = 0.15;
+/// Most letters one lesson can unlock, however good the typist.
+pub const MAX_UNLOCK_BURST: u8 = 3;
+/// The mean confidence each extra letter of a burst costs, derived from the two
+/// constants above: clearing every gate unlocks [`MAX_UNLOCK_BURST`] letters.
+const UNLOCK_BURST_GATES: [f32; (MAX_UNLOCK_BURST - 1) as usize] = [
+    UNLOCK_CONFIDENCE + UNLOCK_BURST_STEP,
+    UNLOCK_CONFIDENCE + 2.0 * UNLOCK_BURST_STEP,
+];
 /// Hard accuracy floor: below this, nothing unlocks.
 pub const UNLOCK_ACCURACY: f32 = 0.90;
 /// The rung after the letters: punctuation prose needs, whatever the language.
@@ -81,8 +94,22 @@ pub enum BlockReason {
 /// What the progression rule decided.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Verdict {
-    Unlock(char),
+    /// A qualifying lesson: `next` is unlocked first and `count` in total, the
+    /// rest coming straight after it in the teaching order.
+    Unlock {
+        next: char,
+        count: u8,
+    },
     Blocked(BlockReason),
+}
+
+/// How many letters a lesson at `mean` confidence earns: one at the gate, one
+/// more per [`UNLOCK_BURST_STEP`] above it, capped at [`MAX_UNLOCK_BURST`].
+fn unlock_burst(mean: f32) -> u8 {
+    1 + UNLOCK_BURST_GATES
+        .iter()
+        .filter(|gate| mean >= **gate)
+        .count() as u8
 }
 
 /// One layout+language pair's worth of progress.
@@ -207,28 +234,48 @@ impl Profile {
             return Verdict::Blocked(BlockReason::Accuracy(ch, accuracy));
         }
         match self.mean_confidence(reachable, target_interval_ms) {
-            Some(mean) if mean >= UNLOCK_CONFIDENCE => Verdict::Unlock(next),
+            Some(mean) if mean >= UNLOCK_CONFIDENCE => Verdict::Unlock {
+                next,
+                count: unlock_burst(mean),
+            },
             // No reachable key at all is genuinely no confidence, not a pass.
             Some(mean) => Verdict::Blocked(BlockReason::LowConfidence(mean)),
             None => Verdict::Blocked(BlockReason::LowConfidence(0.0)),
         }
     }
 
-    /// Act on a verdict. An [`Verdict::Unlock`] is recorded as an automatic
-    /// unlock and returned; a block changes nothing.
-    pub fn apply(&mut self, verdict: Verdict, now_ms: u64) -> Option<UnlockEvent> {
-        let Verdict::Unlock(ch) = verdict else {
-            return None;
+    /// Act on a verdict. An [`Verdict::Unlock`] is recorded as automatic
+    /// unlocks - the whole burst, walking the teaching order - and returned; a
+    /// block changes nothing.
+    pub fn apply(
+        &mut self,
+        verdict: Verdict,
+        layout: &Layout,
+        lang: &str,
+        reachable: &BTreeSet<char>,
+        now_ms: u64,
+    ) -> Vec<UnlockEvent> {
+        let Verdict::Unlock { next, count } = verdict else {
+            return Vec::new();
         };
-        self.unlocked.insert(ch);
-        self.unlocks_this_session = self.unlocks_this_session.saturating_add(1);
-        let event = UnlockEvent {
-            ch,
-            ts_ms: now_ms,
-            how: UnlockHow::Auto,
-        };
-        self.last_unlock = Some(event);
-        Some(event)
+        let mut events = Vec::with_capacity(count as usize);
+        let mut next = Some(next);
+        for _ in 0..count {
+            let Some(ch) = next.take() else {
+                break;
+            };
+            self.unlocked.insert(ch);
+            self.unlocks_this_session = self.unlocks_this_session.saturating_add(1);
+            let event = UnlockEvent {
+                ch,
+                ts_ms: now_ms,
+                how: UnlockHow::Auto,
+            };
+            self.last_unlock = Some(event);
+            events.push(event);
+            next = self.next_key(layout, lang, reachable);
+        }
+        events
     }
 
     /// Fold one finished lesson's per-key totals into the profile.
@@ -377,11 +424,33 @@ mod tests {
     }
 
     #[test]
-    fn strong_reachable_keys_unlock_the_next_letter() {
+    fn strong_reachable_keys_unlock_a_full_burst() {
+        // Every reachable key is at the confidence ceiling, so this lesson earns
+        // the whole burst, not a single letter.
         let profile = profile_with("tnse");
         assert_eq!(
             profile.verdict(&colemak(), "en", &chars("tnse"), TARGET),
-            Verdict::Unlock('i')
+            Verdict::Unlock {
+                next: 'i',
+                count: MAX_UNLOCK_BURST
+            }
+        );
+    }
+
+    #[test]
+    fn a_barely_confident_lesson_earns_one_letter() {
+        // 0.70 is over the gate but under the first burst step: a typist who is
+        // merely at target gets the next letter, not a shortcut through the
+        // teaching order.
+        assert_eq!(unlock_burst(UNLOCK_CONFIDENCE), 1);
+        assert_eq!(unlock_burst(0.70), 1);
+        assert_eq!(unlock_burst(UNLOCK_BURST_GATES[0]), 2);
+        assert_eq!(unlock_burst(UNLOCK_BURST_GATES[1]), 3);
+        assert_eq!(unlock_burst(1.0), MAX_UNLOCK_BURST);
+        assert_eq!(
+            UNLOCK_BURST_GATES.len() + 1,
+            MAX_UNLOCK_BURST as usize,
+            "the gates and the cap must describe the same burst"
         );
     }
 
@@ -399,7 +468,10 @@ mod tests {
         assert!((mean - 1.0).abs() < 1e-5, "mean was {mean}");
         assert_eq!(
             profile.verdict(&colemak(), "en", &reachable, TARGET),
-            Verdict::Unlock('i')
+            Verdict::Unlock {
+                next: 'i',
+                count: MAX_UNLOCK_BURST
+            }
         );
     }
 
@@ -453,7 +525,31 @@ mod tests {
         }
         assert_eq!(
             profile.verdict(&colemak(), "en", &chars("etao"), TARGET),
-            Verdict::Unlock('i')
+            Verdict::Unlock {
+                next: 'i',
+                count: MAX_UNLOCK_BURST
+            }
+        );
+    }
+
+    #[test]
+    fn a_lesson_unlocks_the_burst_in_teaching_order() {
+        let mut profile = profile_with("tns");
+        let layout = colemak();
+        let reachable = chars("tns");
+        let verdict = profile.verdict(&layout, "en", &reachable, TARGET);
+        let events = profile.apply(verdict, &layout, "en", &reachable, 42);
+        let chs: Vec<char> = events.iter().map(|event| event.ch).collect();
+        assert_eq!(chs, vec!['i', 'n', 's'], "straight down the order");
+        assert!(
+            events
+                .iter()
+                .all(|event| event.how == UnlockHow::Auto && event.ts_ms == 42),
+            "every letter is an automatic unlock from this lesson"
+        );
+        assert_eq!(
+            profile.unlocks_this_session, 3,
+            "the count is a statistic now"
         );
     }
 
@@ -463,19 +559,17 @@ mod tests {
         let layout = colemak();
         let reachable = chars("tns");
         let mut chs = Vec::new();
-        for (i, now) in [10, 20, 30, 40].into_iter().enumerate() {
+        for now in [10, 20, 30, 40] {
             let verdict = profile.verdict(&layout, "en", &reachable, TARGET);
-            let event = profile
-                .apply(verdict, now)
-                .unwrap_or_else(|| panic!("unlock {i} was refused: {verdict:?}"));
-            assert_eq!(event.how, UnlockHow::Auto);
-            assert_eq!(event.ts_ms, now);
-            chs.push(event.ch);
+            let events = profile.apply(verdict, &layout, "en", &reachable, now);
+            assert!(!events.is_empty(), "unlock at {now} was refused");
+            chs.extend(events.iter().map(|event| event.ch));
+            assert_eq!(profile.unlocks_this_session as usize, chs.len());
         }
-        assert_eq!(chs, vec!['i', 'n', 's', 'h'], "straight down the order");
         assert_eq!(
-            profile.unlocks_this_session, 4,
-            "the count is a statistic now"
+            chs,
+            vec!['i', 'n', 's', 'h', 'r', 'g', 'm', 'q', 'w', 'f', 'p', 'b'],
+            "the session has no cap at any multiple of the burst"
         );
     }
 
@@ -569,7 +663,10 @@ mod tests {
             .collect();
         assert_eq!(
             profile.verdict(&colemak(), "en", &chars("tnse"), TARGET),
-            Verdict::Unlock('i')
+            Verdict::Unlock {
+                next: 'i',
+                count: MAX_UNLOCK_BURST
+            }
         );
     }
 
@@ -585,7 +682,16 @@ mod tests {
         ));
         let path = dir.join("nested/profiles/colemak-dh.en.json");
         let mut profile = profile_with("tnse");
-        profile.apply(Verdict::Unlock('r'), 42);
+        profile.apply(
+            Verdict::Unlock {
+                next: 'r',
+                count: 1,
+            },
+            &colemak(),
+            "en",
+            &chars("tnse"),
+            42,
+        );
         profile.lesson_index = 7;
         profile.tests_completed = 3;
 
@@ -624,7 +730,7 @@ mod tests {
     #[test]
     fn the_punctuation_rung_follows_the_letters() {
         let layout = colemak();
-        let mut set: Vec<char> = layout.unlock_order_for("en");
+        let set: Vec<char> = layout.unlock_order_for("en");
         assert_eq!(
             set.len(),
             layout
@@ -644,17 +750,23 @@ mod tests {
 
         assert_eq!(
             profile.verdict(&layout, "en", &reachable, TARGET),
-            Verdict::Unlock('\'')
+            Verdict::Unlock {
+                next: '\'',
+                count: MAX_UNLOCK_BURST
+            }
+        );
+        let verdict = profile.verdict(&layout, "en", &reachable, TARGET);
+        let events = profile.apply(verdict, &layout, "en", &reachable, 5);
+        let chs: Vec<char> = events.iter().map(|event| event.ch).collect();
+        assert_eq!(
+            chs,
+            vec!['\'', ',', '.'],
+            "the burst walks the rung, not just the teaching letters"
         );
         assert_eq!(
-            profile.apply(Verdict::Unlock('\''), 5).expect("unlock").ch,
-            '\''
-        );
-        profile.keys.extend(strong("'"));
-        set.push('\'');
-        assert_eq!(
-            profile.verdict(&layout, "en", &reachable, TARGET),
-            Verdict::Unlock(',')
+            profile.next_key(&layout, "en", &reachable),
+            Some(';'),
+            "and stops where the board runs out of the rung"
         );
     }
 
@@ -673,15 +785,19 @@ mod tests {
         profile.unlocked = set.iter().copied().collect();
         let reachable: BTreeSet<char> = set.iter().copied().chain(extras.iter().copied()).collect();
 
-        for (i, expected) in extras.iter().copied().enumerate() {
-            assert_eq!(
-                profile.verdict(&layout, "fr", &reachable, TARGET),
-                Verdict::Unlock(expected),
-                "extra {i}"
-            );
-            profile.apply(Verdict::Unlock(expected), i as u64);
-            profile.keys.extend(strong(&expected.to_string()));
-        }
+        // The burst wants three letters but this rung only has the two extras
+        // the board can type, so it hands out those and stops.
+        assert_eq!(
+            profile.verdict(&layout, "fr", &reachable, TARGET),
+            Verdict::Unlock {
+                next: extras[0],
+                count: MAX_UNLOCK_BURST
+            }
+        );
+        let verdict = profile.verdict(&layout, "fr", &reachable, TARGET);
+        let events = profile.apply(verdict, &layout, "fr", &reachable, 0);
+        let chs: Vec<char> = events.iter().map(|event| event.ch).collect();
+        assert_eq!(chs, extras, "the extras in order, all that exists");
         assert_eq!(
             profile.verdict(&layout, "fr", &reachable, TARGET),
             Verdict::Blocked(BlockReason::NoNextKey),
